@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name:       Badlands Playlists
- * Description:       Builds unofficial, fan-made per-show Podcasting 2.0 playlist feeds (podcast:medium "podcastL") from the Badlands Media feed, refreshes them on a schedule, and pings podping.cloud when a playlist changes.
- * Version:           1.1.0
+ * Description:       Builds unofficial, fan-made per-show Podcasting 2.0 playlist feeds (podcast:medium "podcastL") from the Badlands Media feed, refreshes them on a schedule, notifies Podcast Index when a playlist changes, and pings podping.cloud too if you have a token.
+ * Version:           1.2.0
  * Requires PHP:      7.4
  * License:           GPL-2.0-or-later
  *
@@ -10,10 +10,13 @@
  *   Daily (WP-Cron) the plugin downloads the Badlands Media RSS feed, works out which show each
  *   episode belongs to from the title prefix, and writes one static XML file per show to
  *   wp-content/uploads/playlists/badlands/<show>.xml. Each file contains only podcast:remoteItem
- *   references (original feed GUID + episode GUID). A file is only rewritten, and only pinged,
- *   when its content actually changed.
+ *   references (original feed GUID + episode GUID). A file is only rewritten, and only announced,
+ *   when its content actually changed. "Announced" means: Podcast Index is notified through its
+ *   hub/pubnotify endpoint (no API key needed), and podping.cloud is pinged if a token is set.
+ *   Both are queued per playlist and retried on later runs if they fail.
  *
  * OPTIONAL SETTINGS (put in wp-config.php, above the "That's all, stop editing!" line)
+ *   define( 'BADLANDS_PLAYLISTS_PI_NOTIFY', true );              // notify Podcast Index on changes (default true; false turns it off)
  *   define( 'BADLANDS_PLAYLISTS_PODPING_TOKEN', 'your-podping.cloud-token' ); // keep secrets out of the database
  *   define( 'BADLANDS_PLAYLISTS_CONTACT',  'you@example.com' );  // shown in each feed description (omitted if unset)
  *   define( 'BADLANDS_PLAYLISTS_SCHEDULE', 'daily' );            // 'hourly' | 'twicedaily' | 'daily'
@@ -35,7 +38,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 final class Badlands_Playlists {
 
-	const VERSION     = '1.1.0';
+	const VERSION     = '1.2.0';
 	const HOOK        = 'badlands_playlists_run';
 	const SOURCE_URL  = 'https://feed.podbean.com/badlandsmedia/feed.xml';
 	const SOURCE_NAME = 'Badlands Media';
@@ -44,6 +47,7 @@ final class Badlands_Playlists {
 	const ITUNES_NS   = 'http://www.itunes.com/dtds/podcast-1.0.dtd';
 	const GUID_NS     = 'ead4c236-bf58-58c6-a2c6-a6b28d128cb6'; // podcast namespace UUID for podcast:guid
 	const PODPING_URL = 'https://podping.cloud/';
+	const PI_NOTIFY_URL = 'https://api.podcastindex.org/api/1.0/hub/pubnotify'; // GET ?url=<feed>; takes no API key
 	const OPT_STATE   = 'badlands_playlists_state';
 	const OPT_STATUS  = 'badlands_playlists_status';
 	const OPT_LOCK    = 'badlands_playlists_lock';
@@ -193,8 +197,13 @@ final class Badlands_Playlists {
 			'item_count'    => 0,
 			'hashes'        => array(),
 			'feeds'         => array(),
-			'pending'       => array(),
+			'pending'       => array(), // podping.cloud queue:  slug => failed attempts so far
+			'pi_pending'    => array(), // Podcast Index queue: slug => failed attempts so far
 		);
+	}
+
+	private static function notify_enabled() {
+		return (bool) self::cfg( 'BADLANDS_PLAYLISTS_PI_NOTIFY', true );
 	}
 
 	private static function do_run() {
@@ -303,6 +312,9 @@ final class Badlands_Playlists {
 			$changed[]                 = $slug;
 			if ( ! isset( $state['pending'][ $slug ] ) ) {
 				$state['pending'][ $slug ] = 0;
+			}
+			if ( self::notify_enabled() && ! isset( $state['pi_pending'][ $slug ] ) ) {
+				$state['pi_pending'][ $slug ] = 0;
 			}
 		}
 
@@ -648,13 +660,17 @@ final class Badlands_Playlists {
 	/* Podping                                                             */
 	/* ------------------------------------------------------------------ */
 
-	/** Sends pings for every playlist flagged as changed, retries failures on later runs, then saves state. */
+	/** Announces every playlist flagged as changed (Podcast Index + podping), retries failures on later runs, then saves state. */
 	private static function finish_pings( array &$state, array &$notes ) {
+		self::notify_podcast_index( $state, $notes );
+
 		$pending = $state['pending'];
 		if ( $pending ) {
 			$token = self::token();
 			if ( '' === $token ) {
-				$notes[] = count( $pending ) . ' playlist(s) changed but no podping token is configured, so no pings were sent. Define BADLANDS_PLAYLISTS_PODPING_TOKEN in wp-config.php.';
+				$notes[] = count( $pending ) . ' playlist(s) are waiting for a podping because no podping token is configured'
+					. ( self::notify_enabled() ? ' (Podcast Index is still notified directly)' : '' )
+					. '. Define BADLANDS_PLAYLISTS_PODPING_TOKEN in wp-config.php to send them.';
 			} else {
 				foreach ( array_keys( $pending ) as $slug ) {
 					$q = array( 'url' => self::feed_url( $slug ), 'reason' => 'update' );
@@ -684,6 +700,53 @@ final class Badlands_Playlists {
 			}
 		}
 		update_option( self::OPT_STATE, $state, false );
+	}
+
+	/**
+	 * Tells Podcast Index that each changed playlist has updated, so it re-checks the feed soon.
+	 * Endpoint: GET /hub/pubnotify?url=<feed>. It takes no API key (so none is sent) and answers
+	 * 200 {"status":"true","description":"Feed marked for immediate update."}. A 200 does not prove the
+	 * feed is in the index: submit each playlist once at podcastindex.org/add.
+	 */
+	private static function notify_podcast_index( array &$state, array &$notes ) {
+		if ( empty( $state['pi_pending'] ) ) {
+			return;
+		}
+		if ( ! self::notify_enabled() ) {
+			$state['pi_pending'] = array();
+			return;
+		}
+		$sent = 0;
+		foreach ( array_keys( $state['pi_pending'] ) as $slug ) {
+			$res  = wp_remote_get(
+				self::PI_NOTIFY_URL . '?' . http_build_query( array( 'url' => self::feed_url( $slug ) ), '', '&', PHP_QUERY_RFC3986 ),
+				array( 'timeout' => 15, 'user-agent' => self::user_agent() )
+			);
+			$code = is_wp_error( $res ) ? 0 : (int) wp_remote_retrieve_response_code( $res );
+			$ok   = false;
+			if ( 200 === $code ) {
+				$json = json_decode( (string) wp_remote_retrieve_body( $res ), true );
+				$ok   = is_array( $json ) && isset( $json['status'] ) && filter_var( $json['status'], FILTER_VALIDATE_BOOLEAN );
+			}
+			if ( $ok ) {
+				unset( $state['pi_pending'][ $slug ] );
+				$sent++;
+			} else {
+				$why   = $code ? ( 200 === $code ? 'unexpected reply' : "HTTP $code" ) : 'no response';
+				$tries = (int) $state['pi_pending'][ $slug ] + 1;
+				if ( $tries >= self::MAX_PING_ATTEMPTS ) {
+					unset( $state['pi_pending'][ $slug ] );
+					$notes[] = "Gave up notifying Podcast Index about $slug after $tries attempts (last result: $why).";
+				} else {
+					$state['pi_pending'][ $slug ] = $tries;
+					$notes[]                      = "Podcast Index notify for $slug failed ($why); will retry next run.";
+				}
+			}
+			usleep( 300000 ); // be gentle with the service
+		}
+		if ( $sent ) {
+			$notes[] = "Podcast Index notified about $sent playlist(s).";
+		}
 	}
 
 	/* ------------------------------------------------------------------ */
