@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       Badlands Playlists
  * Description:       Builds unofficial, fan-made per-show Podcasting 2.0 playlist feeds (podcast:medium "podcastL") from the Badlands Media feed, refreshes them on a schedule, notifies Podcast Index when a playlist changes, and pings podping.cloud too if you have a token.
- * Version:           1.2.0
+ * Version:           1.3.0
  * Requires PHP:      7.4
  * License:           GPL-2.0-or-later
  *
@@ -15,7 +15,12 @@
  *   hub/pubnotify endpoint (no API key needed), and podping.cloud is pinged if a token is set.
  *   Both are queued per playlist and retried on later runs if they fail.
  *
- * OPTIONAL SETTINGS (put in wp-config.php, above the "That's all, stop editing!" line)
+ * SETTINGS
+ *   Settings -> Badlands Playlists has two tabs: "Status" (the default) and "Settings". Everything below
+ *   except the podping token can be set on the Settings tab. The same options can also be defined as
+ *   constants in wp-config.php (above the "That's all, stop editing!" line); a constant overrides the
+ *   Settings tab, and its field is then shown locked. The podping token is only ever read from wp-config.php,
+ *   so a secret never has to be stored in the database.
  *   define( 'BADLANDS_PLAYLISTS_PI_NOTIFY', true );              // notify Podcast Index on changes (default true; false turns it off)
  *   define( 'BADLANDS_PLAYLISTS_PODPING_TOKEN', 'your-podping.cloud-token' ); // keep secrets out of the database
  *   define( 'BADLANDS_PLAYLISTS_CONTACT',  'you@example.com' );  // shown in each feed description (omitted if unset)
@@ -38,7 +43,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 final class Badlands_Playlists {
 
-	const VERSION     = '1.2.0';
+	const VERSION     = '1.3.0';
 	const HOOK        = 'badlands_playlists_run';
 	const SOURCE_URL  = 'https://feed.podbean.com/badlandsmedia/feed.xml';
 	const SOURCE_NAME = 'Badlands Media';
@@ -51,18 +56,72 @@ final class Badlands_Playlists {
 	const OPT_STATE   = 'badlands_playlists_state';
 	const OPT_STATUS  = 'badlands_playlists_status';
 	const OPT_LOCK    = 'badlands_playlists_lock';
+	const OPT_SETTINGS = 'badlands_playlists_settings'; // values saved from the Settings tab
+	const PAGE_SLUG   = 'badlands-playlists';
+	const DEFAULT_BASE_URL = 'https://phafe.com/wp-content/uploads/playlists/badlands/';
+	const DEFAULT_LINK     = 'https://phafe.com/';
 	const MAX_PING_ATTEMPTS = 5;
 
 	/* ------------------------------------------------------------------ */
 	/* Configuration                                                       */
 	/* ------------------------------------------------------------------ */
 
+	/** Precedence: wp-config.php constant, then the value saved on the Settings tab, then the built-in default. */
 	private static function cfg( $name, $default ) {
-		return defined( $name ) ? constant( $name ) : $default;
+		if ( defined( $name ) ) {
+			return constant( $name );
+		}
+		$map = self::setting_keys();
+		if ( isset( $map[ $name ] ) ) {
+			$stored = self::stored();
+			$key    = $map[ $name ];
+			if ( array_key_exists( $key, $stored ) && '' !== $stored[ $key ] ) {
+				return $stored[ $key ];
+			}
+		}
+		return $default;
+	}
+
+	/** wp-config.php constant name => key inside the saved settings option. (The podping token is deliberately absent.) */
+	private static function setting_keys() {
+		return array(
+			'BADLANDS_PLAYLISTS_CONTACT'      => 'contact',
+			'BADLANDS_PLAYLISTS_SCHEDULE'     => 'schedule',
+			'BADLANDS_PLAYLISTS_MIN_EPISODES' => 'min_episodes',
+			'BADLANDS_PLAYLISTS_EXCLUDE'      => 'exclude',
+			'BADLANDS_PLAYLISTS_BASE_URL'     => 'base_url',
+			'BADLANDS_PLAYLISTS_LINK'         => 'link',
+			'BADLANDS_PLAYLISTS_PI_NOTIFY'    => 'pi_notify',
+		);
+	}
+
+	private static function stored( $key = null, $default = '' ) {
+		$all = get_option( self::OPT_SETTINGS, array() );
+		$all = is_array( $all ) ? $all : array();
+		if ( null === $key ) {
+			return $all;
+		}
+		return array_key_exists( $key, $all ) ? $all[ $key ] : $default;
+	}
+
+	/** Parses lines like "Daily Herold => The Daily Herold" into variant => canonical name. */
+	public static function parse_alias_lines( $text ) {
+		$out = array();
+		foreach ( (array) preg_split( '/\R/u', (string) $text ) as $line ) {
+			$line = trim( $line );
+			if ( '' === $line || '#' === $line[0] || false === strpos( $line, '=>' ) ) {
+				continue;
+			}
+			list( $variant, $canonical ) = array_map( 'trim', explode( '=>', $line, 2 ) );
+			if ( '' !== $variant && '' !== $canonical ) {
+				$out[ $variant ] = $canonical;
+			}
+		}
+		return $out;
 	}
 
 	private static function base_url() {
-		return trailingslashit( (string) self::cfg( 'BADLANDS_PLAYLISTS_BASE_URL', 'https://phafe.com/wp-content/uploads/playlists/badlands/' ) );
+		return trailingslashit( (string) self::cfg( 'BADLANDS_PLAYLISTS_BASE_URL', self::DEFAULT_BASE_URL ) );
 	}
 
 	private static function feed_url( $slug ) {
@@ -74,11 +133,12 @@ final class Badlands_Playlists {
 	}
 
 	private static function user_agent() {
-		return 'BadlandsPlaylists/' . self::VERSION . ' (+' . (string) self::cfg( 'BADLANDS_PLAYLISTS_LINK', 'https://phafe.com/' ) . ')';
+		return 'BadlandsPlaylists/' . self::VERSION . ' (+' . (string) self::cfg( 'BADLANDS_PLAYLISTS_LINK', self::DEFAULT_LINK ) . ')';
 	}
 
 	private static function aliases() {
-		$raw = apply_filters( 'badlands_playlists_aliases', array() );
+		// Aliases typed on the Settings tab, plus anything added by code through the filter.
+		$raw = apply_filters( 'badlands_playlists_aliases', self::parse_alias_lines( (string) self::stored( 'aliases', '' ) ) );
 		$map = array();
 		if ( is_array( $raw ) ) {
 			foreach ( $raw as $variant => $canonical ) {
@@ -110,7 +170,7 @@ final class Badlands_Playlists {
 				array(
 					self::VERSION,
 					self::base_url(),
-					(string) self::cfg( 'BADLANDS_PLAYLISTS_LINK', 'https://phafe.com/' ),
+					(string) self::cfg( 'BADLANDS_PLAYLISTS_LINK', self::DEFAULT_LINK ),
 					(string) self::cfg( 'BADLANDS_PLAYLISTS_CONTACT', '' ),
 					'' !== self::token(),
 					(int) self::cfg( 'BADLANDS_PLAYLISTS_MIN_EPISODES', 3 ),
@@ -562,7 +622,7 @@ final class Badlands_Playlists {
 
 	/** Returns the feed with a %%LASTBUILD%% placeholder so the content can be hashed independent of the date. */
 	private static function build_playlist( $show, $url, $feed_guid, array $item_guids, $use_podping, $image = '' ) {
-		$link = (string) self::cfg( 'BADLANDS_PLAYLISTS_LINK', 'https://phafe.com/' );
+		$link = (string) self::cfg( 'BADLANDS_PLAYLISTS_LINK', self::DEFAULT_LINK );
 		$out  = '<?xml version="1.0" encoding="UTF-8"?>' . "\n";
 		$out .= '<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:itunes="' . self::ITUNES_NS . '" xmlns:podcast="' . self::PODCAST_NS . '">' . "\n";
 		$out .= "<channel>\n";
@@ -750,17 +810,57 @@ final class Badlands_Playlists {
 	}
 
 	/* ------------------------------------------------------------------ */
-	/* Tools -> Badlands Playlists (status page, optional "Run now")       */
+	/* Settings -> Badlands Playlists  (tabs: Status [default] | Settings) */
 	/* ------------------------------------------------------------------ */
 
 	public static function admin_menu() {
-		add_management_page( 'Badlands Playlists', 'Badlands Playlists', 'manage_options', 'badlands-playlists', array( __CLASS__, 'admin_page' ) );
+		add_options_page( 'Badlands Playlists', 'Badlands Playlists', 'manage_options', self::PAGE_SLUG, array( __CLASS__, 'admin_page' ) );
+	}
+
+	public static function register_settings() {
+		register_setting(
+			'badlands_playlists',
+			self::OPT_SETTINGS,
+			array(
+				'type'              => 'array',
+				'sanitize_callback' => array( __CLASS__, 'sanitize_settings' ),
+				'default'           => array(),
+			)
+		);
+	}
+
+	/** Adds a "Settings" link next to the plugin on the Plugins screen. */
+	public static function action_links( $links ) {
+		array_unshift( $links, '<a href="' . esc_url( self::page_url( 'settings' ) ) . '">Settings</a>' );
+		return $links;
+	}
+
+	private static function page_url( $tab = 'status' ) {
+		return admin_url( 'options-general.php?page=' . self::PAGE_SLUG . ( 'status' === $tab ? '' : '&tab=' . $tab ) );
 	}
 
 	public static function admin_page() {
 		if ( ! current_user_can( 'manage_options' ) ) {
 			return;
 		}
+		$tab = ( isset( $_GET['tab'] ) && 'settings' === $_GET['tab'] ) ? 'settings' : 'status'; // phpcs:ignore WordPress.Security.NonceVerification -- display only
+		echo '<div class="wrap"><h1>Badlands Playlists</h1><hr class="wp-header-end">';
+		echo '<nav class="nav-tab-wrapper">';
+		foreach ( array( 'status' => 'Status', 'settings' => 'Settings' ) as $key => $label ) {
+			echo '<a href="' . esc_url( self::page_url( $key ) ) . '" class="nav-tab' . ( $tab === $key ? ' nav-tab-active' : '' ) . '">' . esc_html( $label ) . '</a>';
+		}
+		echo '</nav>';
+		if ( 'settings' === $tab ) {
+			self::render_settings();
+		} else {
+			self::render_status();
+		}
+		echo '</div>';
+	}
+
+	/* ---------------------------- Status tab ---------------------------- */
+
+	private static function render_status() {
 		if ( isset( $_POST['bp_run_now'] ) && check_admin_referer( 'badlands_playlists_run_now' ) ) {
 			self::run();
 		}
@@ -768,8 +868,7 @@ final class Badlands_Playlists {
 		$state = array_merge( self::default_state(), (array) get_option( self::OPT_STATE, array() ) );
 		$next  = wp_next_scheduled( self::HOOK );
 
-		echo '<div class="wrap"><h1>Badlands Playlists</h1>';
-		echo '<p>Next scheduled run: ' . ( $next ? esc_html( wp_date( 'Y-m-d H:i:s', $next ) ) : '<strong>not scheduled</strong>' ) . '. Podping token: ' . ( '' !== self::token() ? 'configured' : '<strong>not configured</strong>' ) . '.</p>';
+		echo '<p>Next scheduled run: ' . ( $next ? esc_html( wp_date( 'Y-m-d H:i:s', $next ) ) : '<strong>not scheduled</strong>' ) . '. Podping token: ' . ( '' !== self::token() ? 'configured' : '<strong>not configured</strong>' ) . '. Options are on the <a href="' . esc_url( self::page_url( 'settings' ) ) . '">Settings</a> tab.</p>';
 		echo '<form method="post">';
 		wp_nonce_field( 'badlands_playlists_run_now' );
 		echo '<p><button class="button button-primary" name="bp_run_now" value="1">Run now</button></p></form>';
@@ -794,7 +893,203 @@ final class Badlands_Playlists {
 			}
 			echo '</ul>';
 		}
-		echo '</div>';
+	}
+
+	/* --------------------------- Settings tab --------------------------- */
+
+	private static $warned = array();
+
+	/** The sanitize callback can run twice on the very first save, so each warning is shown once. */
+	private static function warn( $code, $message ) {
+		if ( isset( self::$warned[ $code ] ) ) {
+			return;
+		}
+		self::$warned[ $code ] = true;
+		add_settings_error( self::OPT_SETTINGS, 'bp_' . $code, $message, 'warning' );
+	}
+
+	/**
+	 * Settings API callback: validates what was submitted on the Settings tab.
+	 * Idempotent. Fields locked by a wp-config.php constant are not submitted, so their stored values are kept.
+	 */
+	public static function sanitize_settings( $input ) {
+		$input     = is_array( $input ) ? $input : array();
+		$out       = self::stored();
+		$prev_base = self::base_url();
+
+		if ( ! defined( 'BADLANDS_PLAYLISTS_CONTACT' ) ) {
+			$out['contact'] = mb_substr( sanitize_text_field( (string) ( $input['contact'] ?? '' ) ), 0, 200 );
+		}
+		if ( ! defined( 'BADLANDS_PLAYLISTS_SCHEDULE' ) ) {
+			$s               = (string) ( $input['schedule'] ?? 'daily' );
+			$out['schedule'] = in_array( $s, array( 'hourly', 'twicedaily', 'daily' ), true ) ? $s : 'daily';
+		}
+		if ( ! defined( 'BADLANDS_PLAYLISTS_MIN_EPISODES' ) ) {
+			$out['min_episodes'] = max( 1, min( 100, (int) ( $input['min_episodes'] ?? 3 ) ) );
+		}
+		if ( ! defined( 'BADLANDS_PLAYLISTS_EXCLUDE' ) ) {
+			$lines = $input['exclude'] ?? array();
+			$lines = is_array( $lines ) ? $lines : preg_split( '/\R/u', sanitize_textarea_field( (string) $lines ) );
+			$slugs = array();
+			foreach ( (array) $lines as $l ) {
+				$slug = self::slugify( (string) $l );
+				if ( '' !== $slug ) {
+					$slugs[ $slug ] = $slug;
+				}
+			}
+			$out['exclude'] = array_values( $slugs );
+		}
+		if ( ! defined( 'BADLANDS_PLAYLISTS_PI_NOTIFY' ) ) {
+			$out['pi_notify'] = ! empty( $input['pi_notify'] );
+		}
+
+		// Aliases ("Variant => Canonical"): keep valid lines, tell the user about the rest.
+		$ok  = array();
+		$bad = 0;
+		foreach ( (array) preg_split( '/\R/u', sanitize_textarea_field( (string) ( $input['aliases'] ?? '' ) ) ) as $line ) {
+			$line = trim( $line );
+			if ( '' === $line ) {
+				continue;
+			}
+			$parsed = self::parse_alias_lines( $line );
+			if ( $parsed ) {
+				$ok[] = key( $parsed ) . ' => ' . current( $parsed );
+			} else {
+				$bad++;
+			}
+		}
+		$out['aliases'] = implode( "\n", $ok );
+		if ( $bad ) {
+			self::warn( 'aliases', $bad . ' alias line(s) were ignored. Write each as: Variant name => Canonical name' );
+		}
+
+		// Advanced: web addresses.
+		if ( ! defined( 'BADLANDS_PLAYLISTS_BASE_URL' ) ) {
+			$u = trim( (string) ( $input['base_url'] ?? '' ) );
+			if ( '' === $u ) {
+				$out['base_url'] = '';
+			} else {
+				$clean = esc_url_raw( $u, array( 'http', 'https' ) );
+				if ( '' === $clean ) {
+					self::warn( 'base_url', 'The playlist folder URL is not a valid web address, so the previous value was kept.' );
+				} else {
+					$out['base_url'] = trailingslashit( $clean );
+				}
+			}
+			$effective = '' !== (string) ( $out['base_url'] ?? '' ) ? $out['base_url'] : self::DEFAULT_BASE_URL;
+			if ( trailingslashit( $effective ) !== $prev_base ) {
+				self::warn( 'base_changed', 'The playlist folder URL changed. Every playlist feed URL and podcast:guid changes with it, so the feeds will need to be submitted to Podcast Index again.' );
+			}
+		}
+		if ( ! defined( 'BADLANDS_PLAYLISTS_LINK' ) ) {
+			$u = trim( (string) ( $input['link'] ?? '' ) );
+			if ( '' === $u ) {
+				$out['link'] = '';
+			} else {
+				$clean = esc_url_raw( $u, array( 'http', 'https' ) );
+				if ( '' === $clean ) {
+					self::warn( 'link', 'The site link is not a valid web address, so the previous value was kept.' );
+				} else {
+					$out['link'] = $clean;
+				}
+			}
+		}
+		return $out;
+	}
+
+	private static function lock_note( $const ) {
+		return defined( $const ) ? ' <strong>Set in wp-config.php</strong>, which overrides this page. Remove <code>' . esc_html( $const ) . '</code> from wp-config.php to manage it here.' : '';
+	}
+
+	private static function disabled_attr( $const ) {
+		return defined( $const ) ? ' disabled="disabled"' : '';
+	}
+
+	private static function row( $label, $for, $field, $desc = '' ) {
+		echo '<tr><th scope="row">' . ( '' !== $for ? '<label for="' . esc_attr( $for ) . '">' . esc_html( $label ) . '</label>' : esc_html( $label ) ) . '</th><td>' . $field . ( '' !== $desc ? '<p class="description">' . $desc . '</p>' : '' ) . '</td></tr>'; // phpcs:ignore WordPress.Security.EscapeOutput -- $field and $desc are built from escaped parts
+	}
+
+	private static function render_settings() {
+		$o = self::OPT_SETTINGS;
+
+		echo '<form method="post" action="options.php">';
+		settings_fields( 'badlands_playlists' );
+		echo '<p>Changes are used the next time the playlists are checked. Press <em>Run now</em> on the <a href="' . esc_url( self::page_url( 'status' ) ) . '">Status</a> tab to apply them straight away.</p>';
+
+		echo '<h2 class="title">Playlists</h2><table class="form-table" role="presentation">';
+		self::row(
+			'Contact address',
+			'bp_contact',
+			'<input type="text" class="regular-text" id="bp_contact" name="' . esc_attr( $o ) . '[contact]" value="' . esc_attr( (string) self::cfg( 'BADLANDS_PLAYLISTS_CONTACT', '' ) ) . '"' . self::disabled_attr( 'BADLANDS_PLAYLISTS_CONTACT' ) . '>',
+			'Shown in every playlist description so people know how to ask for a change or removal. Optional: an email address or a web page.' . self::lock_note( 'BADLANDS_PLAYLISTS_CONTACT' )
+		);
+		self::row(
+			'Minimum episodes',
+			'bp_min',
+			'<input type="number" min="1" max="100" class="small-text" id="bp_min" name="' . esc_attr( $o ) . '[min_episodes]" value="' . esc_attr( (string) (int) self::cfg( 'BADLANDS_PLAYLISTS_MIN_EPISODES', 3 ) ) . '"' . self::disabled_attr( 'BADLANDS_PLAYLISTS_MIN_EPISODES' ) . '>',
+			'A show needs at least this many episodes before it gets a playlist.' . self::lock_note( 'BADLANDS_PLAYLISTS_MIN_EPISODES' )
+		);
+		self::row(
+			'Excluded shows',
+			'bp_exclude',
+			'<textarea class="large-text code" rows="4" id="bp_exclude" name="' . esc_attr( $o ) . '[exclude]"' . self::disabled_attr( 'BADLANDS_PLAYLISTS_EXCLUDE' ) . '>' . esc_textarea( implode( "\n", array_keys( self::excluded() ) ) ) . '</textarea>',
+			'One show per line (its name, or the slug from its feed URL, e.g. <code>badlands-media-special-coverage</code>). These shows do not get a playlist. A playlist file that already exists is left in place: delete it from the playlists folder yourself.' . self::lock_note( 'BADLANDS_PLAYLISTS_EXCLUDE' )
+		);
+		self::row(
+			'Show name aliases',
+			'bp_aliases',
+			'<textarea class="large-text code" rows="4" id="bp_aliases" name="' . esc_attr( $o ) . '[aliases]">' . esc_textarea( (string) self::stored( 'aliases', '' ) ) . '</textarea>',
+			'One per line, written as <code>Variant name =&gt; Canonical name</code>. Use it when the same show appears under slightly different names in episode titles. Aliases added in code through the <code>badlands_playlists_aliases</code> filter also apply.'
+		);
+		echo '</table>';
+
+		echo '<h2 class="title">Schedule and notifications</h2><table class="form-table" role="presentation">';
+		$sched   = self::schedule_name();
+		$choices = array( 'hourly' => 'Every hour', 'twicedaily' => 'Twice a day', 'daily' => 'Once a day' );
+		$select  = '<select id="bp_schedule" name="' . esc_attr( $o ) . '[schedule]"' . self::disabled_attr( 'BADLANDS_PLAYLISTS_SCHEDULE' ) . '>';
+		foreach ( $choices as $value => $label ) {
+			$select .= '<option value="' . esc_attr( $value ) . '"' . ( $sched === $value ? ' selected="selected"' : '' ) . '>' . esc_html( $label ) . '</option>';
+		}
+		$select .= '</select>';
+		self::row(
+			'Check the Badlands Media feed',
+			'bp_schedule',
+			$select,
+			'Uses WordPress cron, which runs when the site gets visitors unless your host calls <code>wp-cron.php</code> on a timer.' . self::lock_note( 'BADLANDS_PLAYLISTS_SCHEDULE' )
+		);
+		self::row(
+			'Notify Podcast Index',
+			'bp_pi',
+			'<label><input type="checkbox" id="bp_pi" name="' . esc_attr( $o ) . '[pi_notify]" value="1"' . ( self::notify_enabled() ? ' checked="checked"' : '' ) . self::disabled_attr( 'BADLANDS_PLAYLISTS_PI_NOTIFY' ) . '> When a playlist changes, ask Podcast Index to re-check it</label>',
+			'No API key is needed. Podcast Index must already know the feed: submit each playlist once at podcastindex.org/add.' . self::lock_note( 'BADLANDS_PLAYLISTS_PI_NOTIFY' )
+		);
+		self::row(
+			'podping.cloud token',
+			'',
+			'' !== self::token() ? '<strong>Configured</strong> in wp-config.php.' : '<strong>Not configured.</strong>',
+			'To also send podpings, add <code>define( \'BADLANDS_PLAYLISTS_PODPING_TOKEN\', \'your-token\' );</code> to wp-config.php. The token is a secret, so it is deliberately not stored in the database and can&#8217;t be entered here.'
+		);
+		echo '</table>';
+
+		echo '<h2 class="title">Advanced</h2>';
+		echo '<p><strong>Leave these alone once your playlists are in use.</strong> Each playlist&#8217;s <code>podcast:guid</code> is derived from its URL, so changing the folder URL creates brand new feeds.</p>';
+		echo '<table class="form-table" role="presentation">';
+		self::row(
+			'Playlist folder URL',
+			'bp_base',
+			'<input type="url" class="large-text code" id="bp_base" name="' . esc_attr( $o ) . '[base_url]" value="' . esc_attr( self::base_url() ) . '"' . self::disabled_attr( 'BADLANDS_PLAYLISTS_BASE_URL' ) . '>',
+			'The public web address of the folder the playlist files are written to (<code>wp-content/uploads/playlists/badlands/</code>). Clear the field to restore the default.' . self::lock_note( 'BADLANDS_PLAYLISTS_BASE_URL' )
+		);
+		self::row(
+			'Site link',
+			'bp_link',
+			'<input type="url" class="regular-text code" id="bp_link" name="' . esc_attr( $o ) . '[link]" value="' . esc_attr( (string) self::cfg( 'BADLANDS_PLAYLISTS_LINK', self::DEFAULT_LINK ) ) . '"' . self::disabled_attr( 'BADLANDS_PLAYLISTS_LINK' ) . '>',
+			'Used as the link in each playlist and in the plugin&#8217;s user agent when it contacts other services. Clear the field to restore the default.' . self::lock_note( 'BADLANDS_PLAYLISTS_LINK' )
+		);
+		echo '</table>';
+
+		submit_button();
+		echo '</form>';
 	}
 }
 
@@ -802,8 +1097,13 @@ register_activation_hook( __FILE__, array( 'Badlands_Playlists', 'activate' ) );
 register_deactivation_hook( __FILE__, array( 'Badlands_Playlists', 'deactivate' ) );
 add_action( 'init', array( 'Badlands_Playlists', 'ensure_schedule' ) );
 add_action( Badlands_Playlists::HOOK, array( 'Badlands_Playlists', 'run' ) );
+// Saving the Settings tab may change the schedule: apply it straight away.
+add_action( 'update_option_' . Badlands_Playlists::OPT_SETTINGS, array( 'Badlands_Playlists', 'ensure_schedule' ) );
+add_action( 'add_option_' . Badlands_Playlists::OPT_SETTINGS, array( 'Badlands_Playlists', 'ensure_schedule' ) );
 if ( is_admin() ) {
 	add_action( 'admin_menu', array( 'Badlands_Playlists', 'admin_menu' ) );
+	add_action( 'admin_init', array( 'Badlands_Playlists', 'register_settings' ) );
+	add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( 'Badlands_Playlists', 'action_links' ) );
 }
 if ( defined( 'WP_CLI' ) && WP_CLI ) {
 	WP_CLI::add_command(

@@ -21,11 +21,17 @@ Safeguards: truncated or suspiciously small downloads are refused and existing p
 
 1. Zip the `badlands-playlists` folder (or use a release zip) and upload it via **Plugins → Add New → Upload Plugin**, then activate.
 2. Playlists appear at `https://<your-site>/wp-content/uploads/playlists/badlands/<show>.xml`.
-3. **Tools → Badlands Playlists** shows status, the show list and a "Run now" button.
+3. **Settings → Badlands Playlists** has two tabs: **Status** (default: next run, last run, the show list, unsorted episodes and a "Run now" button) and **Settings** (all options below). There is also a "Settings" link on the Plugins screen.
 
-The feed URLs default to `phafe.com`. Set `BADLANDS_PLAYLISTS_BASE_URL` and `BADLANDS_PLAYLISTS_LINK` (below) for your own site. Each playlist's `podcast:guid` is derived from its URL, so don't change the URL once feeds are submitted anywhere.
+The feed URLs default to `phafe.com`. Set `BADLANDS_PLAYLISTS_BASE_URL` and `BADLANDS_PLAYLISTS_LINK` (below) for your own site. Each playlist's `podcast:guid` is derived from its URL, so don't change the URL once feeds are submitted anywhere (the Settings tab warns you if you do).
 
-## Configuration (`wp-config.php`)
+## Configuration
+
+Everything except the podping token can be set on the **Settings** tab: contact address, schedule, minimum episodes, excluded shows, show name aliases (one `Variant => Canonical` per line), Podcast Index notification, and (under Advanced) the playlist folder URL and site link. Changes are used at the next run; press *Run now* to apply them immediately.
+
+### `wp-config.php` constants
+
+A constant always overrides the Settings tab. A field locked by a constant is shown disabled with a note. The podping token can only be set here: it is a secret and is never stored in the database.
 
 | Constant | Purpose |
 | --- | --- |
@@ -38,7 +44,7 @@ The feed URLs default to `phafe.com`. Set `BADLANDS_PLAYLISTS_BASE_URL` and `BAD
 | `BADLANDS_PLAYLISTS_BASE_URL` | Public URL of the playlist folder. |
 | `BADLANDS_PLAYLISTS_LINK` | Site URL used as the channel link. |
 
-Map title variants to one show with the `badlands_playlists_aliases` filter:
+Aliases can also be added in code with the `badlands_playlists_aliases` filter (merged with those on the Settings tab):
 
 ```php
 add_filter( 'badlands_playlists_aliases', function () {
